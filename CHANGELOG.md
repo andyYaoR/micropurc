@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-16
+
+### Fixed
+
+- A pass over the trips no longer keeps node potentials for every OD group.
+  The explicit-Z pass (`batch_solve_and_accumulate`, the estimator's default
+  path) solves every group cold, but it allocated an `n_groups x V` cache of
+  potentials, returned a copy to Python and took it back on the next pass:
+  three such arrays at the peak, about 0.3 MB per OD group on a 12,876-node
+  network, which nothing read. On trip data with hundreds of thousands of
+  distinct origin-destination pairs that ran to tens of GB. Each worker now
+  keeps one row for the group it is solving. On the Copenhagen network with
+  10,000 trips in 9,992 OD pairs the estimate and standard errors are those of
+  0.1.3 to rounding, and peak resident memory falls from 1.58 GiB to 0.91 GiB.
+
+### Changed
+
+- `micropurc._native.batch_solve_and_accumulate` no longer takes `lam_warm`
+  and `od_keys_prev` and no longer returns `lam_cache`: it returns
+  `(H, g, u_or_None, group_keys, stats, aset_hashes)`. The estimator keeps the
+  last pass's group keys as `_last_group_keys`.
+
 ## [0.1.3] - 2026-11-26
 
 ### Changed
