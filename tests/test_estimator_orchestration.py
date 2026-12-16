@@ -263,8 +263,7 @@ class TestNativeVariantAndSolverSettings:
         )
 
         od_key = origin * net.num_nodes + dest
-        np.testing.assert_array_equal(est1._od_keys_prev, [od_key * 2, od_key * 2 + 1])
-        assert est1._lam_warm.shape == (2, net.num_nodes)
+        np.testing.assert_array_equal(est1._last_group_keys, [od_key * 2, od_key * 2 + 1])
         np.testing.assert_allclose(H1, H1_repeat)
         np.testing.assert_allclose(g1, g1_repeat)
         np.testing.assert_allclose(H1, H2)

@@ -81,12 +81,11 @@ class MicroPURCEstimator:
 
         self._precompute_arrays()
 
-        V = self.network.num_nodes
-        # Explicit-Z path: node potentials are round-tripped through Python between
-        # iterations, keyed by OD, to warm-start the next forward solve.
-        self._lam_warm = np.empty((0, V), dtype=np.float64)
-        self._od_keys_prev = np.empty(0, dtype=np.int64)
-        # Lazy path keeps its warm-start state (x, y, z_bl) inside the native context.
+        # Explicit-Z path: every group is solved cold and no state is kept
+        # between passes; the group keys of the last pass are kept for
+        # inspection. The lazy path keeps its warm-start state (x, y, z_bl)
+        # inside the native context.
+        self._last_group_keys = np.empty(0, dtype=np.int64)
         self._native_context: NativePIQPContext | None = None
 
     def _precompute_arrays(self) -> None:
@@ -294,7 +293,7 @@ class MicroPURCEstimator:
 
         solver_cfg = getattr(self.solver, "config", SolverConfig())
 
-        H, g, u_out, lam_cache, od_keys_out, stats, aset_hashes = _native_batch(
+        H, g, u_out, group_keys, stats, aset_hashes = _native_batch(
             Z=Z_flat,
             A_indptr=self._A_indptr,
             A_indices=self._A_indices,
@@ -311,8 +310,6 @@ class MicroPURCEstimator:
             y_indptr=y_indptr,
             y_indices=y_indices,
             y_data=y_data,
-            lam_warm=self._lam_warm,
-            od_keys_prev=self._od_keys_prev,
             trip_variant=tv,
             n_z_variants=n_var,
             projection_mode=self.proj_cfg.mode,
@@ -325,8 +322,7 @@ class MicroPURCEstimator:
             qp_max_iter=solver_cfg.max_iter,
         )
 
-        self._lam_warm = np.ascontiguousarray(lam_cache, dtype=np.float64)
-        self._od_keys_prev = np.ascontiguousarray(od_keys_out, dtype=np.int64)
+        self._last_group_keys = np.ascontiguousarray(group_keys, dtype=np.int64)
 
         H_np = np.array(H)
         g_np = np.array(g)

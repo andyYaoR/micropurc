@@ -1564,9 +1564,6 @@ static nb::tuple batch_solve_and_accumulate(
     nb::ndarray<int64_t, nb::shape<-1>, nb::c_contig> y_indptr_arr,
     nb::ndarray<int64_t, nb::shape<-1>, nb::c_contig> y_indices_arr,
     nb::ndarray<double, nb::shape<-1>, nb::c_contig> y_data_arr,
-    // Warm-start duals from previous iteration (n_unique_prev x V), or empty
-    nb::ndarray<double, nb::shape<-1, -1>, nb::c_contig> lam_warm_arr,
-    nb::ndarray<int64_t, nb::shape<-1>, nb::c_contig> od_keys_prev_arr,
     // Per-trip Z variant (empty array if single Z)
     nb::ndarray<int64_t, nb::shape<-1>, nb::c_contig> trip_variant_arr,
     int n_z_variants,  // 0 = single Z (backward compat), >0 = num variants
@@ -1592,10 +1589,6 @@ static nb::tuple batch_solve_and_accumulate(
     const int64_t *y_indptr = y_indptr_arr.data();
     const int64_t *y_indices = y_indices_arr.data();
     const double *y_data = y_data_arr.data();
-
-    int n_warm = (int)lam_warm_arr.shape(0);
-    const double *lam_warm = lam_warm_arr.data();
-    const int64_t *od_keys_prev = od_keys_prev_arr.data();
 
     std::vector<int> tail_i(L), head_i(L);
     for (int i = 0; i < L; i++) {
@@ -1658,40 +1651,11 @@ static nb::tuple batch_solve_and_accumulate(
     }
     int n_unique_ods = (int)unique_od_keys.size();
 
-    // Warm-start lookup by group key. The caller's od_keys_prev arrives in its
-    // own order, so sort a permutation alongside it and keep warm_key_idx to map
-    // a hit back to the row of lam_warm it came from.
-    std::vector<int64_t> warm_keys_sorted;
-    std::vector<int> warm_key_idx;
-    if (n_warm > 0) {
-        warm_keys_sorted.resize(n_warm);
-        warm_key_idx.resize(n_warm);
-        std::iota(warm_key_idx.begin(), warm_key_idx.end(), 0);
-        for (int i = 0; i < n_warm; i++) warm_keys_sorted[i] = od_keys_prev[i];
-        std::sort(warm_key_idx.begin(), warm_key_idx.end(),
-                  [&](int a, int bb) { return warm_keys_sorted[a] < warm_keys_sorted[bb]; });
-        std::sort(warm_keys_sorted.begin(), warm_keys_sorted.end());
-    }
-
-    // lam cache, one row per unique group. Seeded from the caller's warm duals
-    // where a key matches, then overwritten in place by this call's solve, and
-    // returned whole so the caller can pass it back next iteration. A group whose
-    // solve fails keeps its seeded row, which is the last known dual for that key.
-    std::vector<double> lam_unique((int64_t)n_unique * V, 0.0);
+    // One solve per group, cold: the explicit-Z path keeps no warm state, so a
+    // group's node potentials live in its worker's buffer only while that group
+    // is processed. Nothing here grows with the number of groups but the
+    // per-group iteration counts.
     std::vector<int> qp_iters(n_unique, 0);
-
-    for (int u = 0; u < n_unique; u++) {
-        if (n_warm > 0) {
-            auto it =
-                std::lower_bound(warm_keys_sorted.begin(), warm_keys_sorted.end(), sorted_keys[u]);
-            if (it != warm_keys_sorted.end() && *it == sorted_keys[u]) {
-                int pos = (int)(it - warm_keys_sorted.begin());
-                int orig_idx = warm_key_idx[pos];
-                std::memcpy(lam_unique.data() + (int64_t)u * V, lam_warm + (int64_t)orig_idx * V,
-                            V * sizeof(double));
-            }
-        }
-    }
 
     int n_threads = 1;
     {
@@ -1743,18 +1707,6 @@ static nb::tuple batch_solve_and_accumulate(
     std::vector<double> projection_time_local(n_threads, 0.0);
     std::vector<double> schur_time_local(n_threads, 0.0);
 
-    // Records which groups had a warm dual available. Nothing reads the result:
-    // this path solves every group cold (see fused_worker below), so the flag is
-    // computed and discarded.
-    std::vector<bool> has_warm(n_unique, false);
-    for (int u = 0; u < n_unique; u++) {
-        if (n_warm > 0) {
-            auto it =
-                std::lower_bound(warm_keys_sorted.begin(), warm_keys_sorted.end(), sorted_keys[u]);
-            if (it != warm_keys_sorted.end() && *it == sorted_keys[u]) has_warm[u] = true;
-        }
-    }
-
     std::vector<std::vector<double>> u_per_trip;
     std::vector<char> u_valid;
     if (return_u) {
@@ -1786,7 +1738,7 @@ static nb::tuple batch_solve_and_accumulate(
         std::vector<int> active_idx, kept_rows;
         std::vector<double> A_local_buf, Z_act_buf, c_buf;
         std::vector<int> row_map_scratch;
-        std::vector<double> x_u(L, 0.0), zbl_scratch(L, 0.0);
+        std::vector<double> x_u(L, 0.0), zbl_scratch(L, 0.0), lam_u(V, 0.0);
         std::vector<double> H_i(K * K), g_i(K), u_i(K);
         GroupSchur group_schur;
 
@@ -1798,7 +1750,7 @@ static nb::tuple batch_solve_and_accumulate(
             int o = origins[rep], d = dests[rep];
             int64_t gk = sorted_keys[u];
             int var = (int)(gk % n_var);
-            double *lam_slot = lam_unique.data() + (int64_t)u * V;
+            double *lam_slot = lam_u.data();
             const double *c_var = c + (int64_t)var * L;
             const double *Z_v = Z + (int64_t)var * L * K;
 
@@ -1936,12 +1888,6 @@ static nb::tuple batch_solve_and_accumulate(
         }
     }
 
-    double *lam_out = new double[(int64_t)n_unique * V];
-    std::memcpy(lam_out, lam_unique.data(), (int64_t)n_unique * V * sizeof(double));
-    nb::capsule lam_owner(lam_out, [](void *p) noexcept { delete[] (double *)p; });
-    size_t lam_shape[2] = {(size_t)n_unique, (size_t)V};
-    auto lam_arr_out = nb::ndarray<nb::numpy, double>(lam_out, 2, lam_shape, lam_owner);
-
     int64_t *keys_out = new int64_t[n_unique];
     std::memcpy(keys_out, sorted_keys.data(), n_unique * sizeof(int64_t));
     nb::capsule keys_owner(keys_out, [](void *p) noexcept { delete[] (int64_t *)p; });
@@ -1972,8 +1918,7 @@ static nb::tuple batch_solve_and_accumulate(
     size_t ahash_shape[1] = {(size_t)N};
     auto ahash_arr_out = nb::ndarray<nb::numpy, int64_t>(ahash_out, 1, ahash_shape, ahash_owner);
 
-    return nb::make_tuple(H_arr_out, g_arr_out, u_out, lam_arr_out, keys_arr_out, stats,
-                          ahash_arr_out);
+    return nb::make_tuple(H_arr_out, g_arr_out, u_out, keys_arr_out, stats, ahash_arr_out);
 }
 
 #ifdef HAVE_PIQP
@@ -2466,15 +2411,15 @@ NB_MODULE(_native, m) {
           nb::arg("A_indptr"), nb::arg("A_indices"), nb::arg("A_data"), nb::arg("scale_m"),
           nb::arg("tail"), nb::arg("head"), nb::arg("V"), nb::arg("L"), nb::arg("K"), nb::arg("c"),
           nb::arg("origins"), nb::arg("dests"), nb::arg("y_indptr"), nb::arg("y_indices"),
-          nb::arg("y_data"), nb::arg("lam_warm"), nb::arg("od_keys_prev"), nb::arg("trip_variant"),
-          nb::arg("n_z_variants"), nb::arg("projection_mode"), nb::arg("return_u"),
-          nb::arg("slack_tol") = 0.0, nb::arg("qp_eps_abs") = 1e-12,
-          nb::arg("qp_eps_duality_gap_abs") = 1e-12, nb::arg("qp_eps_rel") = 0.0,
-          nb::arg("qp_eps_duality_gap_rel") = 0.0, nb::arg("qp_max_iter") = 1000,
+          nb::arg("y_data"), nb::arg("trip_variant"), nb::arg("n_z_variants"),
+          nb::arg("projection_mode"), nb::arg("return_u"), nb::arg("slack_tol") = 0.0,
+          nb::arg("qp_eps_abs") = 1e-12, nb::arg("qp_eps_duality_gap_abs") = 1e-12,
+          nb::arg("qp_eps_rel") = 0.0, nb::arg("qp_eps_duality_gap_rel") = 0.0,
+          nb::arg("qp_max_iter") = 1000,
           "Memory-optimized fused QP-solve + accumulate pipeline.\n\n"
           "Active-set detection via dual slack (KKT sign test).\n"
           "Groups by (OD, variant) for trip-specific Z support.\n"
           "Solver reused across groups via update(c, b).\n"
-          "Warm-start keyed by group: OD for single Z, OD-variant otherwise.\n\n"
-          "Returns (H, g, u_or_None, lam_cache, group_keys, stats_dict).");
+          "Every group solved cold; no state is kept between calls.\n\n"
+          "Returns (H, g, u_or_None, group_keys, stats_dict, aset_hashes).");
 }
